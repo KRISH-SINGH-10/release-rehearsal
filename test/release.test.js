@@ -189,6 +189,23 @@ test('removing a commitment needs a reason and is recorded', async () => {
   assert.match((await call({ op: 'preview', decision: 'Window', value: 3 })).error, /Add a commitment/);
 });
 
+test('a deleted team issue can still be removed by its saved key', async () => {
+  const { call, state } = site();
+  await call({ op: 'setup', revision: 0, pageId: '10', name: 'Window' });
+  await call({ op: 'rule', revision: 1, decision: 'Window', issueKey: 'OPS-1', kind: 'max', limit: 18 });
+  state.hidden.add('OPS-1');
+  assert.match((await call({ op: 'load' })).decisions[0].error, /linked to Window/);
+  assert.match(
+    (await call({ op: 'rule', revision: 2, decision: 'Window', issueKey: 'OPS-1', kind: 'max', limit: 9 })).error,
+    /Couldn't find Jira issue OPS-1/,
+  );
+  assert.deepEqual(
+    await call({ op: 'remove', revision: 2, decision: 'Window', issueKey: 'ops-1', reason: 'Issue deleted' }),
+    saved(3),
+  );
+  assert.deepEqual((await call({ op: 'load' })).decisions[0].rules, []);
+});
+
 test('a restricted decision stays hidden without hiding the others', async () => {
   const { call, state } = site();
   await call({ op: 'setup', revision: 0, pageId: '10', name: 'Window' });

@@ -147,7 +147,16 @@ module.exports = function createReleaseResolver({ api, route, kvs, Filter, Filte
     const index = findDecision(data, payload.decision ?? data.decisions[0].name);
     const decision = data.decisions[index];
     const key = issueKey(payload.issueKey, 'team issue');
-    const linked = await s.issue(key);
+    let linked;
+    try {
+      linked = await s.issue(key);
+    } catch (error) {
+      // A deleted or now-hidden team issue can still be removed by the key
+      // it was saved under, so one lost issue never blocks a decision.
+      const saved = decision.rules.find((r) => r.key === key);
+      if (payload.op !== 'remove' || !saved) throw error;
+      linked = { id: saved.id, key };
+    }
     const old = decision.rules.find((r) => r.id === linked.id);
     const reason = String(payload.reason ?? '').trim().slice(0, 500);
     let rules;
@@ -163,7 +172,7 @@ module.exports = function createReleaseResolver({ api, route, kvs, Filter, Filte
       if (!linked.fields.assignee)
         throw Error(`Assign ${linked.key} to its accountable owner first.`);
       if (!['min', 'max'].includes(payload.kind)) throw Error('Choose a minimum or maximum.');
-      const rule = { id: linked.id, limit: quantity(payload.limit), kind: payload.kind };
+      const rule = { id: linked.id, key: linked.key, limit: quantity(payload.limit), kind: payload.kind };
       if (old && old.kind === rule.kind && old.limit === rule.limit)
         throw Error(`${linked.key} already commits to ${rule.kind} ${rule.limit}.`);
       if (!old && decision.rules.length >= MAX_COMMITMENTS)
