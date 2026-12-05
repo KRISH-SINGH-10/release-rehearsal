@@ -1,146 +1,215 @@
-const { minutes, evaluate, readDecision } = require('./domain');
-module.exports = function createReleaseResolver({
-  api,
-  route,
-  kvs,
-  Filter,
-  FilterConditions,
-}) {
+const {
+  MAX_DECISIONS,
+  MAX_COMMITMENTS,
+  quantity,
+  evaluate,
+  readDecision,
+  normalise,
+  findDecision,
+  issueKey,
+} = require('./domain');
+
+const HISTORY_LENGTH = 10;
+
+// Turns an Atlassian REST failure into a message the release lead can act on.
+function failure(status, what) {
+  if (status === 401 || status === 403) return `You don't have access to ${what}.`;
+  if (status === 404) return `Couldn't find ${what}, or you don't have access to it.`;
+  if (status === 429) return 'Atlassian is limiting requests right now. Wait a moment and try again.';
+  return `Couldn't read ${what} (HTTP ${status}). Try again.`;
+}
+
+module.exports = function createReleaseResolver({ api, route, kvs, Filter, FilterConditions }) {
   const entity = kvs.entity('rehearsal');
-  async function json(response) {
-    if (!response.ok)
-      throw Error(
-        'Unable to verify. Check access to the release, linked issues, and published page.',
+
+  // Every read runs as the viewer, so the panel never shows Jira or
+  // Confluence content the viewer couldn't open themselves.
+  function session() {
+    const issues = new Map();
+    const pages = new Map();
+    async function json(response, what) {
+      if (!response.ok) throw Error(failure(response.status, what));
+      return response.json();
+    }
+    function issue(id, what = 'Jira issue ' + id) {
+      if (!issues.has(id))
+        issues.set(
+          id,
+          api
+            .asUser()
+            .requestJira(route`/rest/api/3/issue/${id}?fields=assignee,summary`)
+            .then((r) => json(r, what)),
+        );
+      return issues.get(id);
+    }
+    function page(pageId) {
+      if (!pages.has(pageId))
+        pages.set(
+          pageId,
+          api
+            .asUser()
+            .requestConfluence(route`/wiki/api/v2/pages/${pageId}?body-format=atlas_doc_format`)
+            .then((r) => json(r, 'Confluence page ' + pageId)),
+        );
+      return pages.get(pageId);
+    }
+    async function canEdit(id, what) {
+      const result = await json(
+        await api
+          .asUser()
+          .requestJira(route`/rest/api/3/mypermissions?issueId=${id}&permissions=EDIT_ISSUES`),
+        what,
       );
-    return response.json();
+      if (!result.permissions?.EDIT_ISSUES?.havePermission)
+        throw Error(`You need permission to edit ${what}.`);
+    }
+    async function source(decision) {
+      const body = await page(decision.pageId);
+      let doc;
+      try {
+        doc = JSON.parse(body.body.atlas_doc_format.value);
+      } catch {
+        throw Error('The published page body could not be read.');
+      }
+      return { ...readDecision(doc, decision.name), version: body.version.number };
+    }
+    // Reads one decision's published value and its commitments' owners.
+    async function view(decision) {
+      const published = await source(decision);
+      const rules = await Promise.all(
+        decision.rules.map(async (rule) => {
+          const item = await issue(rule.id, 'a Jira issue linked to ' + decision.name);
+          return {
+            ...rule,
+            key: item.key,
+            owner: item.fields.assignee?.displayName || 'Unassigned',
+          };
+        }),
+      );
+      return {
+        name: decision.name,
+        pageId: decision.pageId,
+        unit: published.unit,
+        published: { value: published.value, version: published.version },
+        rules,
+      };
+    }
+    // Like view, but one unreadable decision doesn't hide the others.
+    // Nothing about a restricted decision except its name is returned.
+    async function safeView(decision) {
+      try {
+        return await view(decision);
+      } catch (error) {
+        return { name: decision.name, error: error.message };
+      }
+    }
+    return { issue, canEdit, source, view, safeView };
   }
-  async function issue(id) {
-    return json(
-      await api
-        .asUser()
-        .requestJira(route`/rest/api/3/issue/${id}?fields=assignee,summary`),
-    );
+
+  async function history(key, revision, isReadable, s) {
+    const entries = [];
+    for (let n = revision; n > Math.max(0, revision - HISTORY_LENGTH); n--) {
+      const entry = (await entity.get(key + '-' + n))?.data;
+      if (!entry) continue;
+      if (!isReadable(entry.decision)) continue;
+      if (entry.evidence) {
+        try {
+          entry.evidence = (await s.issue(entry.evidence)).key;
+        } catch {
+          entry.evidence = 'Restricted';
+        }
+      }
+      entries.push({ ...entry, revision: n });
+    }
+    return entries;
   }
-  async function canEdit(id) {
-    const permissions = await json(
-      await api
-        .asUser()
-        .requestJira(
-          route`/rest/api/3/mypermissions?issueId=${id}&permissions=EDIT_ISSUES`,
-        ),
-    );
-    if (!permissions.permissions.EDIT_ISSUES?.havePermission)
-      throw Error('Edit permission is required.');
-  }
-  async function source(pageId, name) {
-    const page = await json(
-      await api
-        .asUser()
-        .requestConfluence(
-          route`/wiki/api/v2/pages/${pageId}?body-format=atlas_doc_format`,
-        ),
-    );
+
+  // Applies one edit and returns the new data and a history entry.
+  async function edit(payload, data, s) {
+    if (payload.op === 'setup' || payload.op === 'connect') {
+      const pageId = String(payload.pageId ?? '').trim();
+      const name = String(payload.name ?? '').trim();
+      if (!/^\d+$/.test(pageId)) throw Error('Enter the numeric page ID from the Confluence URL.');
+      if (!name || name.length > 100) throw Error('Enter the decision row name.');
+      const decisions = data?.decisions || [];
+      if (decisions.some((d) => d.name.toLowerCase() === name.toLowerCase()))
+        throw Error(`"${name}" is already connected.`);
+      if (decisions.length >= MAX_DECISIONS)
+        throw Error(`A release can track ${MAX_DECISIONS} decisions.`);
+      const decision = { pageId, name, rules: [] };
+      await s.source(decision); // Fail now on a wrong page or row name.
+      return {
+        data: { decisions: [...decisions, decision] },
+        change: { decision: name, description: 'Connected published decision' },
+      };
+    }
+    if (!data) throw Error('Connect a decision first.');
+    const index = findDecision(data, payload.decision ?? data.decisions[0].name);
+    const decision = data.decisions[index];
+    const key = issueKey(payload.issueKey, 'team issue');
+    const linked = await s.issue(key);
+    const old = decision.rules.find((r) => r.id === linked.id);
+    const reason = String(payload.reason ?? '').trim().slice(0, 500);
+    let rules;
+    let description;
+    let evidence;
+    if (payload.op === 'remove') {
+      if (!old) throw Error(`${linked.key} has no commitment on ${decision.name}.`);
+      if (!reason) throw Error('Record why this commitment no longer applies.');
+      rules = decision.rules.filter((r) => r.id !== linked.id);
+      description = `${linked.key} removed (was ${old.kind} ${old.limit})`;
+    } else {
+      await s.canEdit(linked.id, linked.key);
+      if (!linked.fields.assignee)
+        throw Error(`Assign ${linked.key} to its accountable owner first.`);
+      if (!['min', 'max'].includes(payload.kind)) throw Error('Choose a minimum or maximum.');
+      const rule = { id: linked.id, limit: quantity(payload.limit), kind: payload.kind };
+      if (old && old.kind === rule.kind && old.limit === rule.limit)
+        throw Error(`${linked.key} already commits to ${rule.kind} ${rule.limit}.`);
+      if (!old && decision.rules.length >= MAX_COMMITMENTS)
+        throw Error(`A decision supports ${MAX_COMMITMENTS} commitments.`);
+      if (old) {
+        if (!reason) throw Error('Record a reason for the revision.');
+        if (!String(payload.evidence ?? '').trim())
+          throw Error('Enter the evidence Jira issue key for the revision.');
+      }
+      rules = [...decision.rules.filter((r) => r.id !== linked.id), rule];
+      description =
+        linked.key + ' ' + (old ? `${old.kind} ${old.limit} → ` : '') + `${rule.kind} ${rule.limit}`;
+    }
+    if (String(payload.evidence ?? '').trim())
+      evidence = await s.issue(issueKey(payload.evidence, 'evidence issue'));
+    const decisions = data.decisions.map((d, i) => (i === index ? { ...d, rules } : d));
     return {
-      value: readDecision(JSON.parse(page.body.atlas_doc_format.value), name),
-      version: page.version.number,
+      data: { decisions },
+      change: { decision: decision.name, description, reason, evidence: evidence?.id || '' },
     };
   }
-  async function snapshot(data) {
-    const published = await source(data.pageId, data.name);
-    const rules = await Promise.all(
-      data.rules.map(async (rule) => {
-        const item = await issue(rule.id);
-        return {
-          ...rule,
-          key: item.key,
-          owner: item.fields.assignee?.displayName || 'Unassigned',
-        };
-      }),
-    );
-    return { published, rules };
-  }
-  return async function release({ payload, context }) {
+
+  return async function release({ payload = {}, context }) {
     try {
+      const s = session();
       const id = context.extension.issue.id;
-      await issue(id);
+      await s.issue(id, 'this release issue');
       const key = 'release-' + id;
       const record = await entity.get(key);
       const revision = record?.revision || 0;
-      let data = record?.data;
-      if (payload.op === 'load' && !data) return { revision };
-      if (['setup', 'rule'].includes(payload.op)) {
-        await canEdit(id);
+      const data = normalise(record?.data);
+
+      if (['setup', 'connect', 'rule', 'remove'].includes(payload.op)) {
+        await s.canEdit(id, 'this release issue');
         if (revision !== payload.revision)
-          throw Error('Another editor changed this release. Reload and retry.');
-        let change;
-        if (payload.op === 'setup') {
-          if (data) throw Error('Release already configured.');
-          if (!/^\d+$/.test(payload.pageId) || !payload.name?.trim())
-            throw Error('Enter a page ID and decision name.');
-          data = {
-            pageId: payload.pageId,
-            name: payload.name.trim(),
-            rules: [],
-          };
-          change = { description: 'Connected published decision' };
-        } else {
-          if (!data) throw Error('Connect a decision first.');
-          if (!payload.issueKey?.trim())
-            throw Error('Enter the team Jira issue key.');
-          const linked = await issue(payload.issueKey.trim());
-          await canEdit(linked.id);
-          if (!linked.fields.assignee)
-            throw Error(
-              'Assign the Jira issue to its accountable owner first.',
-            );
-          if (!['min', 'max'].includes(payload.kind))
-            throw Error('Choose a minimum or maximum.');
-          const rule = {
-            id: linked.id,
-            limit: minutes(payload.limit),
-            kind: payload.kind,
-          };
-          const old = data.rules.find((r) => r.id === linked.id);
-          if (!old && data.rules.length >= 50)
-            throw Error('This release supports 50 commitments.');
-          let evidence;
-          if (old) {
-            if (!payload.reason?.trim())
-              throw Error('Record a reason for the revision.');
-            if (!payload.evidence?.trim())
-              throw Error('Enter the evidence Jira issue key.');
-            evidence = await issue(payload.evidence.trim());
-          }
-          change = {
-            description:
-              linked.key +
-              ' ' +
-              (old ? old.kind + ' ' + old.limit + ' → ' : '') +
-              rule.kind +
-              ' ' +
-              rule.limit,
-            reason: payload.reason?.slice(0, 500) || '',
-            evidence: evidence?.id || '',
-          };
-          data = {
-            ...data,
-            rules: [...data.rules.filter((r) => r.id !== linked.id), rule],
-          };
-        }
-        const observed = await snapshot(data);
+          throw Error('Someone else changed this release. Reload and try again.');
+        const { data: next, change } = await edit(payload, data, s);
+        const changed = next.decisions.find((d) => d.name === change.decision);
+        const observed = await s.source(changed);
         const conditions = new Filter().and(
           'revision',
-          revision
-            ? FilterConditions.equalTo(revision)
-            : FilterConditions.notExists(),
+          revision ? FilterConditions.equalTo(revision) : FilterConditions.notExists(),
         );
         await kvs
           .transact()
-          .set(
-            key,
-            { revision: revision + 1, data },
-            { entityName: 'rehearsal', conditions },
-          )
+          .set(key, { revision: revision + 1, data: next }, { entityName: 'rehearsal', conditions })
           .set(
             key + '-' + (revision + 1),
             {
@@ -149,48 +218,36 @@ module.exports = function createReleaseResolver({
                 ...change,
                 actor: context.accountId,
                 time: new Date().toISOString(),
-                pageVersion: observed.published.version,
+                pageVersion: observed.version,
               },
             },
             { entityName: 'rehearsal' },
           )
           .execute();
-        return { saved: true };
+        return { saved: true, revision: revision + 1 };
       }
-      const current = await snapshot(data);
-      if (payload.op === 'load') {
-        const history = [];
-        for (let n = revision; n > Math.max(0, revision - 10); n--) {
-          const entry = (await entity.get(key + '-' + n))?.data;
-          if (entry?.evidence) {
-            try {
-              entry.evidence = (await issue(entry.evidence)).key;
-            } catch {
-              entry.evidence = 'Restricted';
-            }
-          }
-          if (entry) history.push(entry);
-        }
-        return {
-          revision,
-          name: data.name,
-          pageId: data.pageId,
-          ...current,
-          history,
-        };
+
+      if (payload.op === 'load' || !payload.op) {
+        if (!data) return { revision };
+        const decisions = await Promise.all(data.decisions.map(s.safeView));
+        // Entries saved before multi-decision support belong to the first decision.
+        const readable = new Set(
+          decisions.filter((d) => !d.error).map((d) => d.name.toLowerCase()),
+        );
+        const isReadable = (name) =>
+          readable.has((name || data.decisions[0].name).toLowerCase());
+        return { revision, decisions, history: await history(key, revision, isReadable, s) };
       }
-      const value =
-        payload.op === 'verify'
-          ? current.published.value
-          : minutes(payload.value);
-      return {
-        ...current,
-        revision,
-        value,
-        result: evaluate(value, current.rules),
-      };
+
+      if (payload.op !== 'preview' && payload.op !== 'verify') throw Error('Unknown action.');
+      if (!data) throw Error('Connect a decision first.');
+      const current = await s.view(
+        data.decisions[findDecision(data, payload.decision ?? data.decisions[0].name)],
+      );
+      const value = payload.op === 'verify' ? current.published.value : quantity(payload.value);
+      return { ...current, revision, value, result: evaluate(value, current.rules) };
     } catch (error) {
-      return { error: error.message?.slice(0, 250) || 'Unable to verify.' };
+      return { error: String(error?.message || 'Unable to complete the check.').slice(0, 250) };
     }
   };
 };
