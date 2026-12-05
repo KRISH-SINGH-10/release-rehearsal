@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Release Rehearsal tab recorder</title>
+<style>
+body { font: 18px/1.55 system-ui; max-width: 38rem; margin: 8vh auto; padding: 1.5rem; color: #172b4d }
+button { font: inherit; padding: .5rem 1rem }
+a { color: #064eac }
+</style>
+<h1>Record the Confluence decision</h1>
+<p>Open the decision in Chrome. When the rollback table is visible, come back here and choose that tab in the sharing dialog.</p>
+<p><a href="https://one-atlas-utux.atlassian.net/wiki/pages/viewpage.action?pageId=3702786" target="_blank" rel="noopener">Open the rollback decision</a></p>
+<button id="record">Choose Confluence tab</button>
+<p id="status" role="status">Ready. The clip lasts 15 seconds and has no audio.</p>
+<a id="download" hidden download="release-rehearsal-confluence.webm">Save the Confluence clip</a>
+<script>
+const button = document.querySelector('#record');
+const statusLine = document.querySelector('#status');
+const download = document.querySelector('#download');
+button.onclick = async () => {
+  button.disabled = true;
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getDisplayMedia({
+      video: { displaySurface: 'browser' }, audio: false,
+      monitorTypeSurfaces: 'exclude', surfaceSwitching: 'exclude', selfBrowserSurface: 'exclude'
+    });
+    const track = stream.getVideoTracks()[0];
+    if (track.getSettings().displaySurface !== 'browser') throw Error('Choose a browser tab. Nothing was recorded.');
+    if (!confirm('Did you select the Release Rehearsal Confluence decision tab, with the published rollback table visible?')) throw Error('Cancelled before recording.');
+    const recorder = new MediaRecorder(stream);
+    const chunks = [];
+    recorder.ondataavailable = event => { if (event.data.size) chunks.push(event.data); };
+    recorder.onstop = () => {
+      stream.getTracks().forEach(t => t.stop());
+      const clip = new Blob(chunks, { type: recorder.mimeType });
+      download.href = URL.createObjectURL(clip);
+      download.download = 'release-rehearsal-confluence.' + (clip.type.includes('mp4') ? 'mp4' : 'webm');
+      download.hidden = false;
+      download.click();
+      statusLine.textContent = 'Recording finished. The clip is ready to save.';
+      button.disabled = false;
+    };
+    recorder.start();
+    statusLine.textContent = 'Recording the selected tab for 15 seconds.';
+    setTimeout(() => { if (recorder.state === 'recording') recorder.stop(); }, 15000);
+  } catch (error) {
+    stream?.getTracks().forEach(t => t.stop());
+    statusLine.textContent = error.message;
+    button.disabled = false;
+  }
+};
+</script>
+</html>

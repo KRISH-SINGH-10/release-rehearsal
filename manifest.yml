@@ -1,0 +1,38 @@
+modules:
+  jira:issuePanel:
+    - key: release-rehearsal-panel
+      title: Release Rehearsal
+      icon: https://developer.atlassian.com/platform/forge/images/icons/issue-panel-icon.svg
+      resource: panel
+      render: native
+      resolver:
+        function: resolver
+  function:
+    - key: resolver
+      handler: index.handler
+resources:
+  - key: panel
+    path: src/frontend.jsx
+app:
+  id: ari:cloud:ecosystem::app/a454b58c-be38-4d1b-9641-ec6c9a3acc37
+  runtime:
+    name: nodejs24.x
+  compatibility:
+    jira:
+      required: true
+    confluence:
+      required: false
+  storage:
+    entities:
+      - name: rehearsal
+        attributes:
+          revision:
+            type: integer
+          data:
+            type: any
+permissions:
+  scopes:
+    - read:jira-work
+    - read:jira-user
+    - read:page:confluence
+    - storage:app

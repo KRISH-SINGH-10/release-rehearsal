@@ -1,0 +1,7 @@
+node_modules/
+.env
+.forge/
+# demo recordings stay local
+*.mp4
+# separately versioned policy site
+policy-site/
